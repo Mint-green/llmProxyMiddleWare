@@ -39,7 +39,7 @@ MIMO_VLM_MODEL = "mimo-v2.5"
 
 # 端口，转发目标地址（当前默认为 mimo 新加坡站地址）
 PORT = 8765
-UPSTREAM_URL = "http://127.0.0.1:8765"
+UPSTREAM_URL = "https://token-plan-sgp.xiaomimimo.com/anthropic"
 
 # 黑名单：强制处理图片（优先级最高）。支持前缀匹配和 /regex/ 格式
 BLACKLIST_MODELS = ["mimo-v2.5-pro"]
