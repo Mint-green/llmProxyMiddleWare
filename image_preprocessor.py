@@ -184,56 +184,60 @@ def find_images_in_content(content):
     """
     扫描 content 数组，找到所有 image block。
     递归扫描 tool_result 中的嵌套 content。
-    返回 [(index, image_block, path_or_None, is_nested), ...]
-    is_nested=True 表示图片在 tool_result.content 中
+    图片和路径按顺序配对（支持多图连续排列的场景）。
+    返回 [(index, image_block, path_or_None, path_block_index_or_None, is_nested), ...]
     """
     if not isinstance(content, list):
         return []
 
-    positions = []
-    i = 0
-    while i < len(content):
-        block = content[i]
-        if isinstance(block, dict) and block.get("type") == "image":
-            path = None
-            # 检查下一个 block 是否是路径 text
-            if i + 1 < len(content):
-                next_block = content[i + 1]
-                m = None
-                if (isinstance(next_block, dict)
-                        and next_block.get("type") == "text"):
-                    m = IMAGE_PATH_RE.match(next_block.get("text", ""))
-                if m:
-                    path = m.group(1)
-                    i += 2
-                    positions.append((i - 2, block, path, False))
-                    continue
-            i += 1
-            positions.append((i - 1, block, None, False))
-            continue
+    # 收集顶层图片和路径
+    image_positions = []
+    path_blocks = {}  # {path_text: block_index}
 
-        # 递归扫描 tool_result 的嵌套 content
+    for i, block in enumerate(content):
+        if isinstance(block, dict) and block.get("type") == "image":
+            image_positions.append((i, block))
+        elif (isinstance(block, dict) and block.get("type") == "text"
+              and IMAGE_PATH_RE.match(block.get("text", ""))):
+            m = IMAGE_PATH_RE.match(block.get("text", ""))
+            if m:
+                path_blocks[m.group(1)] = i
+
+    # 按顺序配对图片和路径（同路径文本按出现顺序分配）
+    used_paths = set()
+    path_order = list(path_blocks.keys())
+    positions = []
+    path_idx = 0
+    for i, img_block in image_positions:
+        path = None
+        path_bi = None
+        if path_idx < len(path_order):
+            path = path_order[path_idx]
+            path_bi = path_blocks[path]
+            path_idx += 1
+        positions.append((i, img_block, path, path_bi, False))
+
+    # 递归扫描 tool_result 的嵌套 content
+    for i, block in enumerate(content):
         if isinstance(block, dict) and block.get("type") == "tool_result":
             nested = block.get("content")
             if isinstance(nested, list):
                 for ni, nblock in enumerate(nested):
                     if isinstance(nblock, dict) and nblock.get("type") == "image":
-                        positions.append((ni, nblock, None, True))
-
-        i += 1
+                        positions.append((ni, nblock, None, None, True))
 
     return positions
 
 
-def replace_content_blocks(content, replacements, nested_replacements=None):
+def replace_content_blocks(content, replacements, nested_replacements=None, remove_indices=None):
     """
     替换 content 中的 image blocks。
     replacements: {original_index: replacement_text_block} — 顶层
     nested_replacements: {parent_index: {child_index: replacement}} — tool_result 嵌套
+    remove_indices: set of indices to remove (e.g. [Image: source] path blocks)
     """
+    # 先处理 tool_result 嵌套中的图片（在原 content 上原地修改）
     new_content = list(content)
-
-    # 先处理 tool_result 嵌套中的图片（从后往前）
     if nested_replacements:
         for parent_idx, child_repls in nested_replacements.items():
             parent = new_content[parent_idx]
@@ -245,18 +249,28 @@ def replace_content_blocks(content, replacements, nested_replacements=None):
                         new_child[child_idx:child_idx + 1] = [child_repls[child_idx]]
                     parent["content"] = new_child
 
-    # 再处理顶层图片（从后往前）
+    # 收集需要删除的索引：显式 remove_indices + 路径 text block
+    all_remove = set(remove_indices) if remove_indices else set()
     if replacements:
-        for orig_idx in sorted(replacements.keys(), reverse=True):
-            end_idx = orig_idx + 1
-            if (end_idx < len(new_content)
-                    and isinstance(new_content[end_idx], dict)
-                    and new_content[end_idx].get("type") == "text"
-                    and IMAGE_PATH_RE.match(new_content[end_idx].get("text", ""))):
-                end_idx += 1
-            new_content[orig_idx:end_idx] = [replacements[orig_idx]]
+        for orig_idx in replacements:
+            next_idx = orig_idx + 1
+            if (next_idx < len(new_content)
+                    and isinstance(new_content[next_idx], dict)
+                    and new_content[next_idx].get("type") == "text"
+                    and IMAGE_PATH_RE.match(new_content[next_idx].get("text", ""))):
+                all_remove.add(next_idx)
 
-    return new_content
+    # 单次遍历重建，避免 pop 导致的 index shifting
+    result = []
+    for i, block in enumerate(new_content):
+        if i in all_remove:
+            continue
+        if i in replacements:
+            result.append(replacements[i])
+        else:
+            result.append(block)
+
+    return result
 
 
 # ============================================================
@@ -266,16 +280,17 @@ def replace_content_blocks(content, replacements, nested_replacements=None):
 SEM = asyncio.Semaphore(VLM_CONCURRENCY)
 
 
-def _build_vlm_prompt(user_question):
-    """构建 VLM prompt，包含用户问题（如果有）"""
-    base = ("Describe this image in detail, focusing on text, UI elements, "
-            "code, and key visual content.")
-    if user_question:
-        return (f"User's question: {user_question}\n\n"
-                f"{base}\n\n"
-                f"Please answer the user's question based on the image. "
-                f"If the question is not related to the image, still describe the image briefly.")
-    return base
+VLM_PROMPT_TEMPLATE = """图片代理：根据用户消息，描述 [Image #{image_num}] 的内容。
+用户消息：{user_text}
+要求：结合用户问题描述图片内容，重点描述标记/框选区域，给出足够上下文让下游LLM回答问题。简洁回答。"""
+
+
+def _build_vlm_prompt(user_text, image_num):
+    """构建 VLM prompt，包含完整用户消息和当前图片编号"""
+    return VLM_PROMPT_TEMPLATE.format(
+        user_text=user_text if user_text else "（无文本内容）",
+        image_num=image_num,
+    )
 
 
 async def _call_minimax_vlm(session, base64_data, media_type, prompt):
@@ -288,6 +303,7 @@ async def _call_minimax_vlm(session, base64_data, media_type, prompt):
     body = {
         "prompt": prompt,
         "image_url": f"data:{media_type};base64,{base64_data}",
+        "max_tokens": 1024,
     }
     async with session.post(
         MINIMAX_VLM_URL,
@@ -314,7 +330,7 @@ async def _call_mimo_vlm(session, base64_data, media_type, prompt):
     }
     body = {
         "model": MIMO_VLM_MODEL,
-        "max_tokens": 4096,
+        "max_tokens": 1024,
         "messages": [
             {
                 "role": "user",
@@ -351,11 +367,11 @@ async def _call_mimo_vlm(session, base64_data, media_type, prompt):
         return (desc, False)
 
 
-async def call_vlm(session, base64_data, media_type, user_question=""):
+async def call_vlm(session, base64_data, media_type, user_text="", image_num=1):
     """调用 VLM API 获取图片描述。返回 (描述, 耗时秒, 是否失败)"""
     t0 = time.monotonic()
     async with SEM:
-        prompt = _build_vlm_prompt(user_question)
+        prompt = _build_vlm_prompt(user_text, image_num)
         try:
             if VLM_PROVIDER == "mimo":
                 desc, is_error = await _call_mimo_vlm(
@@ -417,23 +433,24 @@ async def proxy_handler(request):
     if last_user_idx is None:
         return await forward_request(request, raw_body)
 
-    # 提取最后一条 user 消息中的文本（作为 VLM 问题上下文）
-    user_question = ""
+    # 提取最后一条 user 消息中的文本（过滤掉 [Image: source] 路径块）
+    user_text = ""
     last_user_content = messages[last_user_idx].get("content")
     if isinstance(last_user_content, list):
         text_parts = []
         for block in last_user_content:
             if isinstance(block, dict) and block.get("type") == "text":
-                text_parts.append(block.get("text", ""))
-        user_question = "\n".join(text_parts).strip()
+                text = block.get("text", "")
+                if not IMAGE_PATH_RE.match(text):
+                    text_parts.append(text)
+        user_text = "\n".join(text_parts).strip()
     elif isinstance(last_user_content, str):
-        user_question = last_user_content.strip()
+        user_text = last_user_content.strip()
 
-    # 扫描所有 messages，收集图片位置
-    # latest_images: [(msg_idx, content_idx, image_block, path, is_nested), ...]
-    # history_images: [(msg_idx, content_idx, image_block, path, is_nested), ...]
-    latest_images = []
-    history_images = []
+    # 扫描所有 messages，按出现顺序分配全局图片编号
+    # all_images: [(msg_idx, content_idx, image_block, path, is_nested, global_num), ...]
+    all_images = []
+    global_img_num = 0
 
     for mi, msg in enumerate(messages):
         content = msg.get("content")
@@ -441,11 +458,14 @@ async def proxy_handler(request):
             continue
 
         images = find_images_in_content(content)
-        for orig_idx, img_block, path, is_nested in images:
-            if mi == last_user_idx:
-                latest_images.append((mi, orig_idx, img_block, path, is_nested))
-            else:
-                history_images.append((mi, orig_idx, img_block, path, is_nested))
+        for orig_idx, img_block, path, path_bi, is_nested in images:
+            global_img_num += 1
+            all_images.append((mi, orig_idx, img_block, path, path_bi, is_nested, global_img_num))
+
+    # 分离最新消息图片和历史消息图片
+    # 元组: (msg_idx, orig_idx, img_block, path, path_bi, is_nested, global_num)
+    latest_images = [t for t in all_images if t[0] == last_user_idx]
+    history_images = [t for t in all_images if t[0] != last_user_idx]
 
     if not latest_images and not history_images:
         return await forward_request(request, raw_body)
@@ -453,7 +473,8 @@ async def proxy_handler(request):
     ts = datetime.now().strftime("%H:%M:%S")
     parts_scan = []
     if latest_images:
-        parts_scan.append(f"{len(latest_images)}张VLM")
+        nums = ", ".join(f"#{gn}" for _, _, _, _, _, _, gn in latest_images)
+        parts_scan.append(f"{len(latest_images)}张VLM({nums})")
     if history_images:
         parts_scan.append(f"{len(history_images)}张历史")
     print(f"[{ts}] [{model}] 扫描: {' + '.join(parts_scan)}", flush=True)
@@ -469,17 +490,18 @@ async def proxy_handler(request):
     if latest_images:
         async with aiohttp.ClientSession() as vlm_session:
             tasks = []
-            for _, _, img_block, _, _ in latest_images:
+            for _, _, img_block, _, _, _, global_num in latest_images:
                 source = img_block.get("source", {})
                 tasks.append(call_vlm(
                     vlm_session,
                     source.get("data", ""),
                     source.get("media_type", "image/png"),
-                    user_question,
+                    user_text,
+                    global_num,
                 ))
             results = await asyncio.gather(*tasks)
 
-        for idx, (_, _, img_block, path, _) in enumerate(latest_images):
+        for idx, (_, _, img_block, path, _, _, global_num) in enumerate(latest_images):
             desc, elapsed, is_error = results[idx]
             source = img_block.get("source", {})
             img_size_kb = len(source.get("data", "")) * 3 // 4 // 1024
@@ -493,18 +515,19 @@ async def proxy_handler(request):
                 vlm_fail_count += 1
                 notify("VLM 调用失败", f"[{model}] {img_id}: {desc[:80]}")
                 desc = f"[VLM调用失败] {desc}"
-            path_text = f"\n原图路径：{path}" if path else ""
-            vlm_descriptions[id(img_block)] = f"[VLM图片理解] {desc}{path_text}"
+            path_line = f"\n原图路径：{path}" if path else ""
+            desc_text = f"[VLM图片理解 #{global_num}]\n{desc}{path_line}\n[/VLM图片理解 #{global_num}]"
+            vlm_descriptions[id(img_block)] = desc_text
 
     # 替换最新消息中的图片
     if latest_images:
         msg_content = messages[last_user_idx]["content"]
         replacements = {}
         nested_replacements = {}
-        for _, orig_idx, img_block, path, is_nested in latest_images:
+        path_remove = set()
+        for _, orig_idx, img_block, path, path_bi, is_nested, _ in latest_images:
             desc_text = vlm_descriptions[id(img_block)]
             if is_nested:
-                # 找到包含此图片的 tool_result parent index
                 for ci, block in enumerate(msg_content):
                     if (isinstance(block, dict) and block.get("type") == "tool_result"
                             and isinstance(block.get("content"), list)
@@ -514,24 +537,41 @@ async def proxy_handler(request):
                         break
             else:
                 replacements[orig_idx] = {"type": "text", "text": desc_text}
-        messages[last_user_idx]["content"] = replace_content_blocks(msg_content, replacements, nested_replacements or None)
+                if path_bi is not None:
+                    path_remove.add(path_bi)
+        messages[last_user_idx]["content"] = replace_content_blocks(
+            msg_content, replacements, nested_replacements or None, path_remove)
+
+        # 追加 fallback 提示到消息末尾
+        fallback_note = (
+            "\n\n（注：以上图片内容为代理前置 VLM 理解结果，CLI 工具实际不存储，后续会被清理。"
+            "如需保留，请自行完整复述需要的内容。"
+            "若理解不够清晰，请使用 MCP/Skill 工具读取对应原图路径重新分析）"
+        )
+        content = messages[last_user_idx]["content"]
+        if isinstance(content, list) and content:
+            last_block = content[-1]
+            if isinstance(last_block, dict) and last_block.get("type") == "text":
+                last_block["text"] = last_block.get("text", "") + fallback_note
+            else:
+                content.append({"type": "text", "text": fallback_note.strip()})
 
     # 替换历史消息中的图片（仅标记，不调 VLM）
     if STRIP_HISTORY_IMAGES and history_images:
         # 按 msg_idx 分组
         by_msg = {}
-        for mi, orig_idx, img_block, path, is_nested in history_images:
-            by_msg.setdefault(mi, []).append((orig_idx, path, is_nested))
+        for mi, orig_idx, img_block, path, path_bi, is_nested, global_num in history_images:
+            by_msg.setdefault(mi, []).append((orig_idx, path, path_bi, is_nested, global_num))
 
         for mi, items in by_msg.items():
             msg_content = messages[mi]["content"]
             replacements = {}
             nested_replacements = {}
-            for orig_idx, path, is_nested in items:
-                path_text = f"，原图路径：{path}" if path else ""
+            for orig_idx, path, _, is_nested, global_num in items:
+                path_line = f"\n原图路径：{path}" if path else ""
                 repl_block = {
                     "type": "text",
-                    "text": f"[Proxy处理]为避免模型服务拒绝服务，已替换掉图片{path_text}",
+                    "text": f"[历史图片 #{global_num} 已跳过]{path_line}\n如需理解此图片，请使用 MCP/Skill 工具读取原图路径重新分析\n[/历史图片 #{global_num} 已跳过]",
                 }
                 if is_nested:
                     for ci, block in enumerate(msg_content):
