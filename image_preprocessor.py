@@ -49,6 +49,7 @@ WHITELIST_MODELS = [
     "claude-opus-4",
     "claude-sonnet-4",
     "claude-haiku-4",
+    "mimo-v2.5",
 ]
 
 # 是否处理历史消息中的图片（True=标记替换，False=保留原样）
