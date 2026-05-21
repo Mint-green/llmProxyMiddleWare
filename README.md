@@ -268,13 +268,13 @@ content[-1]: text — fallback 提示（说明 VLM 理解不存储、可自行�
 
 ### 单图情况
 
-![one_pic_scene](.\docs\assets\one_pic_scene.png)
+![one_pic_scene](./docs/assets/one_pic_scene.png)
 
 
 
 ### 多图场景
 
-![multi_pic_scene](.\docs\assets\multi_pic_scene.png)
+![multi_pic_scene](./docs/assets/multi_pic_scene.png)
 
 
 
